@@ -105,11 +105,17 @@ DE options
   niter          Number of DE generations.
   popsize        Candidate solutions per generation.
                  Larger = more thorough search but slower.
+  workers        Number of processes to evaluate candidates in parallel.
+                 1 = no multiprocessing. Only helps for large/slow problems —
+                 each worker process pays its own one-off compile cost, so for
+                 small/quick runs more workers can be slower, not faster.
 
 PSO options
   niter          Number of PSO iterations.
   swarm size     Number of particles in the swarm.
-                 Larger = more thorough search but slower."""
+                 Larger = more thorough search but slower.
+  workers        Number of processes to evaluate particles in parallel.
+                 Same tradeoff as DE's workers, above."""
 
 _HELP_PARALLEL = """\
 n runs     Number of independent optimizations launched simultaneously.
@@ -305,6 +311,7 @@ class OptimizationGUI:
         df = self._de_frame
         self._de_niter   = self._row(df, "niter",   self._entry, 0, default=200)
         self._de_popsize = self._row(df, "popsize", self._entry, 1, default=15)
+        self._de_workers = self._row(df, "workers", self._entry, 2, default=1)
         row += 1
 
         # PSO sub-options
@@ -314,6 +321,7 @@ class OptimizationGUI:
         pf = self._pso_frame
         self._pso_niter      = self._row(pf, "niter",      self._entry, 0, default=100)
         self._pso_swarm_size = self._row(pf, "swarm size", self._entry, 1, default=400)
+        self._pso_workers    = self._row(pf, "workers",    self._entry, 2, default=1)
         row += 1
 
         ttk.Separator(p, orient="horizontal").grid(
@@ -569,11 +577,11 @@ class OptimizationGUI:
 
     # ── Worker thread ─────────────────────────────────────────────────────────
 
-    def _worker(self, run_id, ar, N, freq, SNR, p, chain, mirror, combine_in, cb, stage_cb):
+    def _worker(self, run_id, ar, N, freq, SNR, p, chain, mirror, combine_in, workers, cb, stage_cb):
         try:
             best_res, best_pos = ar.optimize_chain(
                 N, freq, SNR, p, chain,
-                mirror=mirror, combine_in=combine_in,
+                mirror=mirror, combine_in=combine_in, worker=workers,
                 step_callback=cb,
                 stop_event=self._stop_event,
                 stage_callback=stage_cb,
@@ -627,6 +635,17 @@ class OptimizationGUI:
         }
         chain = chain_map.get(method, [("Adam", adam_opts)])
 
+        # Adam has no population to parallelize over, so `workers` only matters
+        # for DE/PSO stages — read it from whichever of those two option panels
+        # is relevant to the chosen method (threads_per_worker is left on its
+        # os.cpu_count()-based auto default; see optimize_PSO for that rationale).
+        if "DE" in method:
+            workers = max(1, _int(self._de_workers, default=1))
+        elif "PSO" in method:
+            workers = max(1, _int(self._pso_workers, default=1))
+        else:
+            workers = 1
+
         # Build AnalyticResidual (one instance, shared read-only across threads)
         try:
             extra = {"e1": AO.e1_sym, "e2": AO.e2_sym} if "forcesym" in mode else {}
@@ -657,7 +676,7 @@ class OptimizationGUI:
             stage_cb = self._make_stage_callback(run_id)
             t = threading.Thread(
                 target=self._worker,
-                args=(run_id, ar, N, freq, SNR, p, chain, mirror, combine_in, cb, stage_cb),
+                args=(run_id, ar, N, freq, SNR, p, chain, mirror, combine_in, workers, cb, stage_cb),
                 daemon=True,
             )
             t.start()

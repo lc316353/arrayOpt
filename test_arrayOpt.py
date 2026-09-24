@@ -16,6 +16,7 @@ Verifies:
   11. writeFile2() / ReadData2() round-trip
   12. stop_event stops Adam / DE / PSO early
   13. Mirror-reflection symmetry with a symmetric array geometry
+  14. worker>1 multiprocessing for PSO/DE (runs, and cleans up under stop_event)
 """
 
 import numpy as np
@@ -645,6 +646,62 @@ def test_reflection_symmetry():
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Test 14: worker>1 multiprocessing for PSO/DE
+# ──────────────────────────────────────────────────────────────────────────────
+
+def test_parallel_workers():
+    _section("Test 14: worker>1 multiprocessing (PSO/DE) runs and cleans up correctly")
+
+    # Kept intentionally tiny (small swarm/population/niter) so the per-worker
+    # one-off JIT compile dominates and the whole test stays well under a minute.
+    # threads_per_worker is passed explicitly (rather than left to the
+    # os.cpu_count()-based auto default) so this doesn't depend on how many
+    # cores the machine running the test happens to have.
+    ar = _make_jax()
+
+    best_res, best_pos = ar.optimize_PSO(
+        N, freq, SNR, p, mirror=mirror, loss=loss,
+        optimization_options={"swarm_size": 10, "niter": 3, "k": 3},
+        worker=2, threads_per_worker=1,
+    )
+    print(f"  PSO worker=2: best_res={best_res:.6f}, pos finite={np.all(np.isfinite(best_pos))}")
+    assert np.isfinite(best_res), f"PSO worker=2 returned a non-finite loss: {best_res}"
+    assert np.all(np.isfinite(best_pos)), f"PSO worker=2 returned a non-finite position: {best_pos}"
+
+    best_res_de, best_pos_de = ar.optimize_DE(
+        N, freq, SNR, p, mirror=mirror, loss=loss,
+        optimization_options={"niter": 2, "popsize": 5},
+        worker=2, threads_per_worker=1,
+    )
+    print(f"  DE  worker=2: best_res={best_res_de:.6f}, pos finite={np.all(np.isfinite(best_pos_de))}")
+    assert np.isfinite(best_res_de), f"DE worker=2 returned a non-finite loss: {best_res_de}"
+    assert np.all(np.isfinite(best_pos_de)), f"DE worker=2 returned a non-finite position: {best_pos_de}"
+
+    # stop_event pre-set + worker>1: the Pool must still close/join cleanly and
+    # return quickly (not hang, not leak worker processes) — same sentinel
+    # behavior as the worker=1 case in Test 12.
+    already_stopped = threading.Event()
+    already_stopped.set()
+    t0 = time.time()
+    res_stopped, pos_stopped = ar.optimize_PSO(
+        N, freq, SNR, p, mirror=mirror, loss=loss,
+        optimization_options={"swarm_size": 10, "niter": 100000, "k": 3},
+        worker=2, threads_per_worker=1, stop_event=already_stopped,
+    )
+    elapsed = time.time() - t0
+    print(f"  PSO worker=2 + pre-set stop_event: elapsed={elapsed:.1f}s, best_res={res_stopped}")
+    assert elapsed < 30, (
+        f"PSO worker=2 with a pre-set stop_event took {elapsed:.1f}s — it should abort "
+        f"(and close its Pool) almost immediately, not run toward niter=100000."
+    )
+    assert res_stopped == float("inf") and np.allclose(pos_stopped, 0.0), (
+        f"expected the same (inf, zeros) sentinel as the worker=1 case, got "
+        f"best_res={res_stopped}, best_pos={np.array(pos_stopped)}."
+    )
+    print("  PASSED")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Run all tests
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -663,6 +720,7 @@ if __name__ == "__main__":
         test_writefile2_roundtrip,
         test_stop_event,
         test_reflection_symmetry,
+        test_parallel_workers,
     ]
 
     passed = []

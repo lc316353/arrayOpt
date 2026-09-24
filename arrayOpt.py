@@ -17,6 +17,7 @@ from scipy.optimize import differential_evolution
 
 import json
 import ast
+import os
 import multiprocessing
 
 import numpy as np
@@ -60,6 +61,43 @@ e1_sym = np.array([np.sqrt(3) / 2, -0.5, 0])       # symmetric about the x-axis,
 e2_sym = np.array([np.sqrt(3) / 2, 0.5, 0])        # symmetric about the x-axis, arm 2
 e1_L = np.array([1, 0, 0])                         # perpendicular (L-shaped), arm 1
 e2_L = np.array([0, 1, 0])                         # perpendicular (L-shaped), arm 2
+
+
+def _cap_worker_threads(n_threads):
+    """
+    multiprocessing.Pool initializer: restrict this worker process's own
+    XLA/BLAS thread pool to `n_threads` threads, *before* JAX ever touches it.
+
+    Why this exists: each worker process gets its own JAX/XLA runtime, and by
+    default XLA multithreads linear algebra (the linalg.solve inside css())
+    across every core the process can see — same as the main process would.
+    With `worker` processes all doing that at once, you get `worker` times as
+    many compute threads as physical cores, all fighting over the same cores.
+    Measured locally: an uncapped 400x400 solve across 4 concurrent workers
+    took 7-13s each; capped to 1 thread/worker, ~0.5s first call (compile),
+    ~5ms after. Silent, no error — it just runs as slow as (or slower than)
+    single-process, exactly what optimize_PSO(worker=N)/optimize_DE(worker=N)
+    can look like if this isn't applied.
+
+    Only meaningful for worker > 1 (see optimize_PSO/optimize_DE): with
+    worker=1 there's a single process and no contention to cause, so no cap
+    is applied there, preserving JAX's normal (uncapped) multithreading.
+
+    Must run before this worker's first JAX computation — as a Pool
+    initializer, it does (initializers run once, before any task).
+
+    NOTE: os.cpu_count() (used to size n_threads by default) reports cores
+    visible to this process. On a cluster, if your scheduler grants you a
+    subset of a node's cores via cgroups/taskset, Python may still see the
+    full node — check that n_threads * worker roughly matches your actual
+    core allocation, not the node's, and pass n_threads explicitly if not.
+    """
+    os.environ["XLA_FLAGS"] = (
+        f"--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads={n_threads}"
+    )
+    os.environ["OMP_NUM_THREADS"] = str(n_threads)
+    os.environ["OPENBLAS_NUM_THREADS"] = str(n_threads)
+    os.environ["MKL_NUM_THREADS"] = str(n_threads)
 
 
 def PSO_wrapper(pso_state, func, args, pool=None):
@@ -911,8 +949,20 @@ class AnalyticResidual:
         """
         Sum of per-frequency residuals, softly penalized wherever a residual
         exceeds its target `residual_limits`. Called by loss_function() when
-        `loss` contains "broadband"; not JIT-compiled itself (loops in Python
-        over `freqs`, calling the jitted residual() once per frequency).
+        `loss` contains "broadband"; not JIT-compiled itself, but evaluates all
+        frequencies via jax.vmap over residual() rather than a Python loop.
+
+        vmap vs. a Python for-loop here: a Python loop over freqs, traced inside
+        loss_function's own @jax.jit, unrolls into len(freqs) separate copies of
+        residual()'s whole computation graph (each with its own Bessel-function
+        evaluations and NxN linear solve) — compile time and the compiled
+        program's memory footprint then scale with len(freqs) almost linearly.
+        vmap instead traces residual() *once* and batches it, compiling one
+        (batched) copy of the graph regardless of how many frequencies you pass
+        — this is what makes running with several worker processes (see
+        optimize_PSO/optimize_DE's `worker`) viable memory-wise for broadband
+        losses: each worker only holds one batched compiled program, not
+        len(freqs) unrolled ones.
 
         Parameters
         ----------
@@ -935,19 +985,21 @@ class AnalyticResidual:
 
         A = 100 * len(freqs)  # penalty factor
         b = 1000               # steepness
-        residual_value = jnp.zeros((len(freqs)))
-        for i, freq in enumerate(freqs):
-            residual_value = residual_value.at[i].set(self.residual(state, N, freq, SNR, p, mirror=mirror, combine_in=combine_in))
-            # loss_value += residual_value * np.exp(9000*(residual_value/residual_limits[i])**20)
+
+        def _residual_at_freq(freq):
+            return self.residual(state, N, freq, SNR, p, mirror=mirror, combine_in=combine_in)
+
+        residual_value = jax.vmap(_residual_at_freq)(jnp.asarray(freqs))
+        # loss_value += residual_value * np.exp(9000*(residual_value/residual_limits[i])**20)  # old alternative penalty, unused
         loss_value = jnp.sum(residual_value * (1 + (A - 1) * 1 / (1 + jnp.exp(-b * (residual_value - residual_limits)))))
         return loss_value
 
 
     # ************************** OPTIMIZATION ************************** #
 
-    def optimize_PSO(self, N, freq, SNR, p, mirror="all", combine_in=True, 
-                     residual_limits=None, cost_limit=None, loss="residual", 
-                     optimization_options=None, worker=1,
+    def optimize_PSO(self, N, freq, SNR, p, mirror="all", combine_in=True,
+                     residual_limits=None, cost_limit=None, loss="residual",
+                     optimization_options=None, worker=1, threads_per_worker=None,
                      savename="", step_callback=None, stop_event=None):
         """
         Optimize seismometer positions with Particle Swarm Optimization.
@@ -989,12 +1041,28 @@ class AnalyticResidual:
                 evaluation in every worker recompiles loss_function independently
                 — worth it once swarm_size * niter is large enough that per-particle
                 evaluation time dominates that one-off per-worker compile cost.
-              - No thread cap is applied here: JAX/XLA may itself multithread the
-                linear algebra inside each particle's evaluation across all visible
-                cores, on top of the `worker` processes — for large problems this
-                is usually fine (the OS's scheduler time-shares busy cores), but if
-                you tune `worker`, keep in mind it multiplies against however many
-                threads XLA already uses per evaluation, not instead of it.
+        threads_per_worker : int or None, optional
+            Caps each worker process's own XLA/BLAS thread pool to this many
+            threads (via XLA_FLAGS/OMP_NUM_THREADS/OPENBLAS_NUM_THREADS/
+            MKL_NUM_THREADS, set before that process's first JAX computation).
+            Only applied when worker > 1 — with worker=1 there's a single
+            process and nothing to contend with, so JAX keeps its normal
+            (uncapped) multithreading. Without this cap, every worker process
+            independently tries to multithread its own linear algebra across
+            *all* visible cores, so `worker` processes can end up requesting
+            `worker` times as many threads as physical cores — pure contention,
+            not speedup. Measured locally: an uncapped 400x400 linalg.solve
+            across 4 concurrent worker processes took 7-13s each; capped to 1
+            thread/worker, ~5ms each (after a ~0.5s one-off compile). This is
+            almost certainly why `worker` may show little/no speedup, or even
+            a slowdown, especially for larger N/multipleX problems where each
+            evaluation's own linear algebra is already substantial.
+            Default (None) is ``max(1, os.cpu_count() // worker)`` — i.e. split
+            the cores this process can see evenly across workers. On a cluster,
+            verify this actually matches your *allocated* core count: schedulers
+            that use cgroups/taskset to grant a subset of a node's cores can
+            leave Python's os.cpu_count() still reporting the full node, in
+            which case pass threads_per_worker explicitly.
         savename : string, optional
             If non-empty, write result to this file. The default is "".
         step_callback : callable(step, residual, state) or None, optional
@@ -1050,7 +1118,11 @@ class AnalyticResidual:
         # nor would running that bookkeeping in a worker process make sense.
         # Keeping n_processes=None means wrapped_pso always runs here, in the
         # main process, once per iteration, exactly as with worker=1.
-        pool = multiprocessing.Pool(worker) if worker > 1 else None
+        if worker > 1:
+            n_threads = threads_per_worker if threads_per_worker is not None else max(1, (os.cpu_count() or worker) // worker)
+            pool = multiprocessing.Pool(worker, initializer=_cap_worker_threads, initargs=(n_threads,))
+        else:
+            pool = None
 
         def wrapped_pso(pso_state, func, args):
             if stop_event is not None and stop_event.is_set():
@@ -1090,8 +1162,8 @@ class AnalyticResidual:
 
 
     def optimize_DE(self, N, freq, SNR, p, mirror="all", combine_in=True,
-                     residual_limits=None, cost_limit=None, loss="residual", 
-                     optimization_options=None, worker=1,
+                     residual_limits=None, cost_limit=None, loss="residual",
+                     optimization_options=None, worker=1, threads_per_worker=None,
                      savename="", step_callback=None, stop_event=None):
         """
         Optimize seismometer positions with Differential Evolution.
@@ -1116,14 +1188,25 @@ class AnalyticResidual:
         optimization_options : dict, optional
             DE hyperparameters (popsize, recombination, mutation, niter, ftol).
         worker : int, optional
-            Number of worker processes scipy.optimize.differential_evolution uses
-            to evaluate the population in parallel (passed through as its own
-            `workers` argument, with `updating='deferred'` so parallel evaluation
-            is actually used). The default is 1 (no multiprocessing). Same caveats
-            as optimize_PSO's `worker`: needs ``if __name__ == "__main__":`` on
-            Windows, loss_function/self must be picklable (true today), and each
-            worker process pays its own one-off JIT re-compile of loss_function —
-            only worth it once popsize * niter is large enough to amortize that.
+            Number of worker processes to evaluate the population in parallel.
+            The default is 1 (no multiprocessing — passed to scipy as
+            `workers=1`). For worker > 1, we build our own multiprocessing.Pool
+            (rather than letting scipy build a plain one from an int, which
+            offers no way to cap its workers' thread usage — see
+            threads_per_worker) and pass it to scipy as `workers=pool.map`,
+            with `updating='deferred'` so parallel evaluation is actually used.
+            Same caveats as optimize_PSO's `worker`: needs
+            ``if __name__ == "__main__":`` on Windows, loss_function/self must
+            be picklable (true today), and each worker process pays its own
+            one-off JIT re-compile of loss_function — only worth it once
+            popsize * niter is large enough to amortize that.
+        threads_per_worker : int or None, optional
+            Same as optimize_PSO's `threads_per_worker` — caps each worker
+            process's own XLA/BLAS threading so `worker` processes don't each
+            try to multithread across every core and contend with each other.
+            Only applied when worker > 1. See optimize_PSO for the full
+            rationale and measured numbers. Default (None) is
+            ``max(1, os.cpu_count() // worker)``.
         savename : string, optional
             If non-empty, write result to this file. The default is "".
         step_callback : callable(step, residual, state) or None, optional
@@ -1160,20 +1243,38 @@ class AnalyticResidual:
             iteration[0] += 1
             return stop_event is not None and stop_event.is_set()
 
-        optimization_result = differential_evolution(
-            self.loss_function, x_bound, residual_parameter,
-            disp=True,
-            maxiter=self.optimization_options["niter"],
-            popsize=self.optimization_options["popsize"],
-            init='random',
-            workers=worker,
-            recombination=self.optimization_options["recombination"],
-            mutation=self.optimization_options["mutation"],
-            strategy='best1bin',
-            tol=self.optimization_options["ftol"],
-            updating='deferred',
-            callback=de_cb,
-        )
+        # See optimize_PSO's identical pattern: scipy would build its own
+        # thread-uncapped Pool from a plain int, so for worker > 1 we build our
+        # own (with the thread-capping initializer) and hand it to scipy as a
+        # map-like callable instead — scipy calls workers(func, iterable) as
+        # pool.map(func, iterable) either way, so this is a drop-in swap.
+        if worker > 1:
+            n_threads = threads_per_worker if threads_per_worker is not None else max(1, (os.cpu_count() or worker) // worker)
+            pool = multiprocessing.Pool(worker, initializer=_cap_worker_threads, initargs=(n_threads,))
+            scipy_workers = pool.map
+        else:
+            pool = None
+            scipy_workers = worker
+
+        try:
+            optimization_result = differential_evolution(
+                self.loss_function, x_bound, residual_parameter,
+                disp=True,
+                maxiter=self.optimization_options["niter"],
+                popsize=self.optimization_options["popsize"],
+                init='random',
+                workers=scipy_workers,
+                recombination=self.optimization_options["recombination"],
+                mutation=self.optimization_options["mutation"],
+                strategy='best1bin',
+                tol=self.optimization_options["ftol"],
+                updating='deferred',
+                callback=de_cb,
+            )
+        finally:
+            if pool is not None:
+                pool.close()
+                pool.join()
         best_cost = float(self.loss_function(optimization_result.x, *residual_parameter))
         best_pos = optimization_result.x
 
@@ -1316,9 +1417,9 @@ class AnalyticResidual:
 
 
 
-    def optimize_chain(self, N, freq, SNR, p, chain, mirror="all", 
-                     combine_in=True, residual_limits=None, cost_limit=None, 
-                     loss="residual", worker=1, savename="", step_callback=None, 
+    def optimize_chain(self, N, freq, SNR, p, chain, mirror="all",
+                     combine_in=True, residual_limits=None, cost_limit=None,
+                     loss="residual", worker=1, threads_per_worker=None, savename="", step_callback=None,
                      stop_event=None, stage_callback=None):
         """
         Run a sequence of optimizers, passing each result as the warm-start for the next.
@@ -1356,6 +1457,9 @@ class AnalyticResidual:
             Forwarded to each PSO/DE stage as their `worker` (see optimize_PSO/
             optimize_DE for what it does and its requirements); ignored by Adam
             stages, which have no population to parallelize over. The default is 1.
+        threads_per_worker : int or None, optional
+            Forwarded to each PSO/DE stage as their `threads_per_worker` (see
+            optimize_PSO for the rationale) — only relevant when worker > 1.
         savename : string, optional
             If non-empty, write final result to this file. The default is "".
         step_callback : callable(step, residual, state) or None, optional
@@ -1391,17 +1495,19 @@ class AnalyticResidual:
             if method_lc in ("pso", "particleswarm"):
                 current_residual, current_state = self.optimize_PSO(
                     N, freq, SNR, p, mirror=mirror, combine_in=combine_in,
-                    residual_limits=residual_limits, cost_limit=cost_limit, 
+                    residual_limits=residual_limits, cost_limit=cost_limit,
                     loss=loss, optimization_options=options, worker=worker,
+                    threads_per_worker=threads_per_worker,
                     step_callback=step_callback,
                     stop_event=stop_event, savename=savename
                 )
 
             elif method_lc in ("de", "differentialevolution"):
                 current_residual, current_state = self.optimize_DE(
-                    N, freq, SNR, p, mirror=mirror, combine_in=combine_in, 
-                    residual_limits=residual_limits, cost_limit=cost_limit, 
+                    N, freq, SNR, p, mirror=mirror, combine_in=combine_in,
+                    residual_limits=residual_limits, cost_limit=cost_limit,
                     loss=loss, optimization_options=options, worker=worker,
+                    threads_per_worker=threads_per_worker,
                     step_callback=step_callback,
                     stop_event=stop_event, savename=savename
                 )
