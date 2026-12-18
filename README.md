@@ -26,7 +26,7 @@ In a new virtual environment run
 * optimization_gui.py is a graphical user interface with live updates on the optimization and seismomter positions, just for visualization. This was created completely with AI (Claude).
 * plotBroadband.py is an example file that uses already optimized positions for broadband evaluation and plotting.
 * runOptimizations.py is a simple example file on how to use arrayOpt.
-* test_arrayOpt.py contains test functions for debugging.
+* test_arrayOpt.py contains test functions for debugging. (Claude)
 
 ## Credits
 
