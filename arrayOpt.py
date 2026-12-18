@@ -69,8 +69,9 @@ def _cap_worker_threads(n_threads):
     XLA/BLAS thread pool to `n_threads` threads, *before* JAX ever touches it.
 
     Why this exists: each worker process gets its own JAX/XLA runtime, and by
-    default XLA multithreads linear algebra (the linalg.solve inside css())
-    across every core the process can see — same as the main process would.
+    default XLA multithreads linear algebra (the Cholesky factor/solve against
+    Css inside residual()) across every core the process can see — same as
+    the main process would.
     With `worker` processes all doing that at once, you get `worker` times as
     many compute threads as physical cores, all fighting over the same cores.
     Measured locally: an uncapped 400x400 solve across 4 concurrent workers
@@ -836,8 +837,19 @@ class AnalyticResidual:
         nn = len(Csn_list)
         Res_v = jnp.zeros(nn)
 
+        # Css is the same matrix for every rr (only the right-hand side changes),
+        # and it's symmetric positive-definite by construction (a cross-power-
+        # spectral-density matrix with 1 + 1/SNR**2 diagonal loading) — so factor
+        # it ONCE via Cholesky and reuse that factorization for all nn solves,
+        # rather than calling the general-case linalg.solve(Css, ...) nn separate
+        # times, which re-factorizes Css from scratch on every call. Verified
+        # bit-exact-to-machine-precision equal to the previous per-call
+        # linalg.solve() results; ~1.1-1.25x faster in local benchmarks (N=40-150
+        # seismometers) with no behavioral change.
+        css_factor = linalg.cho_factor(Css)
+
         for rr in range(nn):
-            X = linalg.solve(Css, Csn_list[rr])
+            X = linalg.cho_solve(css_factor, Csn_list[rr])
             resid = 1.0 - jnp.dot(Csn_list[rr], X) / Cnn_list[rr]
             # Clamp to zero — negative values indicate numerical near-singularity
             resid = jnp.maximum(resid, 1e-12)
@@ -864,7 +876,7 @@ class AnalyticResidual:
         return jnp.sqrt(residual_val + 1e-12)
 
 
-    def loss_function(self, state, N, freq, SNR, p, mirror="all", combine_in=True, residual_limits=None, cost_limit=None, loss="residual"):
+    def loss_function(self, state, N, freq, SNR, p, mirror="all", combine_in=True, residual_limits=None, cost_limit=None, loss="residual", extra_loss_fn=None):
         """
         Optimization objective built on top of residual() / broadband_loss(), with
         optional soft constraints added on top. This is what optimize_PSO/DE/Adam
@@ -886,32 +898,72 @@ class AnalyticResidual:
             Per-frequency target residual for the "broadband" objective. Only used
             when loss contains "broadband"; see broadband_loss().
         cost_limit : float or None, optional
-            Maximum allowed borehole-depth budget. Only applied when loss contains
-            "budget" *in addition to* "residual" or "broadband" (e.g. "residual budget") —
-            passing cost_limit without "budget" in loss has no effect. Defaults to N.
+            Maximum allowed summed borehole depth, in units of full-length
+            boreholes (volume_extent_z[1] - volume_extent_z[0]). The surface is at
+            z = volume_extent_z[1]; each borehole's depth is measured down to its
+            deepest (lowest-z) seismometer. E.g. cost_limit=N/2 allows a mean
+            depth of half the z-extent; exceeding it adds a soft step penalty of
+            ~100. Only applied when loss contains "budget" *in addition to*
+            "residual" or "broadband" (e.g. "residual budget") — passing
+            cost_limit without "budget" in loss has no effect. Defaults to N.
         loss : string (static), optional
             Selects the objective type and its soft constraints, matched by
             substring (case-insensitive):
                 "residual"                     -> residual() at a single freq (default)
                 "broadband"                    -> broadband_loss() over freq (array)
-                add "budget"                   -> scale by a borehole-depth cost penalty
+                add "budget"                   -> add a borehole-depth cost penalty
                 add "unlimited"/"unconstrained" -> skip the volume_extent_z boundary penalty
+        extra_loss_fn : callable or None (static), optional
+            Escape hatch to add your own term to the loss without touching this
+            method — see example_usage.py's "Custom loss term" example. When given,
+            it's called as
+                extra_loss_fn(self, state, N=N, freq=freq, SNR=SNR, p=p,
+                               mirror=mirror, combine_in=combine_in,
+                               residual_limits=residual_limits,
+                               cost_limit=cost_limit, loss=loss)
+            and its return value is *added* to the loss. `self`/`state` are always
+            passed positionally; everything else is passed by keyword so your
+            function only needs to name the ones it actually uses, as long as it
+            also accepts `**kwargs` for the rest — e.g.
+            ``def my_term(self, state, N=None, **kwargs): ...`` is enough to use
+            just `state`/`N` and ignore `freq`/`SNR`/`p`/etc. Inside it you have
+            the same full access as anywhere else on the class: call
+            self.state_to_coordinates(state, N), self.residual(...), reach
+            self.e1/self.d_in1/etc.
+            It must be a plain, JAX-traceable function (only jax.numpy/self.*
+            operations, no Python-level branching on array *values*, no side
+            effects) — it's traced into the same compiled program as everything
+            else here, not called as ordinary Python at runtime. Being a Python
+            callable, it's a *static* argument like `mirror`/`loss`: reusing the
+            same function object across calls hits the compiled-cache like normal,
+            but a *new* function object (e.g. a fresh closure/lambda built inside
+            a loop) forces a recompile every time — define it once (ideally at
+            module level) and reuse that same object. If you also use
+            optimize_PSO/optimize_DE with worker > 1, extra_loss_fn is sent to
+            worker processes the same way loss_function itself is, so it must be
+            a real module-level function there too, not a local closure or lambda
+            (see optimize_PSO's `worker` docs on picklability).
+            For replacing the objective *entirely* rather than adding to it,
+            subclass AnalyticResidual and override loss_function() instead — see
+            example_usage.py's "Full override" example.
 
         Returns
         -------
         float
             Loss value to minimize. Equals the residual only when "unlimited" or
-            "unconstrained" is set and "budget" is not; otherwise inflated by the
-            soft penalty term(s) below.
+            "unconstrained" is set, "budget" is not, and extra_loss_fn is None;
+            otherwise increased by the soft, additive penalty term(s) below (each
+            ~0 when its constraint is satisfied, growing without bound as it's
+            violated) and/or extra_loss_fn's return value.
         """
         # Plain (non-jitted) wrapper so the lock is set on *every* call, including
         # ones that hit an already-compiled cache entry — see residual()/
         # _jit_cache_key()'s docstring for why that matters.
         self._jit_locked = True
-        return self._loss_function_jit(state, N, freq, SNR, p, mirror, combine_in, residual_limits, cost_limit, loss)
+        return self._loss_function_jit(state, N, freq, SNR, p, mirror, combine_in, residual_limits, cost_limit, loss, extra_loss_fn)
 
-    @partial(jax.jit, static_argnums=(0, 2, 6, 7, 10))
-    def _loss_function_jit(self, state, N, freq, SNR, p, mirror="all", combine_in=True, residual_limits=None, cost_limit=None, loss="residual"):
+    @partial(jax.jit, static_argnums=(0, 2, 6, 7, 10, 11))
+    def _loss_function_jit(self, state, N, freq, SNR, p, mirror="all", combine_in=True, residual_limits=None, cost_limit=None, loss="residual", extra_loss_fn=None):
         loss_value = 0
         if "residual" in loss.lower() or loss.lower()[0] == "r":
             loss_value = self.residual(state, N, freq, SNR, p, mirror=mirror, combine_in=combine_in)
@@ -921,27 +973,47 @@ class AnalyticResidual:
             print("unknown loss")
 
         if not ("unlimited" in loss.lower() or "unconstrained" in loss.lower()):
-            # Soft barrier: stays ~1 while z is well within [volume_extent_z[0], ...[1]],
-            # blows up towards A as z approaches or crosses either bound.
-            A = 1e12  # penalty factor
+            # Additive per-point penalty: ~0 per point while z is well within
+            # [volume_extent_z[0], ...[1]], ~A per point once it crosses either
+            # bound (summed over all points, so multiple simultaneous violations
+            # add up). Additive rather than multiplicative so the penalty can't
+            # be masked by a small loss_value (see loss_function's docstring),
+            # and so its gradient doesn't get scaled down by how good the
+            # underlying objective otherwise is.
+            A = 1e4  # penalty added per violating point
             b = 100   # steepness
-            alpha = 10
             x, y, z, Nloc = self.state_to_coordinates(state, N)
-            loss_value *= 1 / alpha * jax.nn.logsumexp(alpha * (
-                A + (1 - A)
-                * jax.nn.sigmoid(b * (z - self.volume_extent_z[0]))
+            in_bounds = (
+                jax.nn.sigmoid(b * (z - self.volume_extent_z[0]))
                 * jax.nn.sigmoid(-b * (z - self.volume_extent_z[1]))
-            ))
+            )
+            loss_value += A * jnp.sum(1 - in_bounds)
         if "budget" in loss.lower():
             if cost_limit is None:
                 cost_limit = N
-            A = 1e4
-            b = 100
+            # Surface at z = volume_extent_z[1]; each borehole is drilled down to
+            # its deepest (= lowest z) seismometer. Depths are normalized to the
+            # full z-extent, so total_depth is in units of "full-length
+            # boreholes" (0..N) and cost_limit=N/2 means mean depth = half extent.
+            A = 1e2  # penalty added when over budget (soft step, saturates at A)
+            b = 100  # steepness [1 / full-length borehole]
             x, y, z, Nloc = self.state_to_coordinates(state, N)
-            maxz = jnp.max(z.reshape((N, self.Nmult)), axis=1)
-            loss_value *= (1 + (A - 1) * jax.nn.sigmoid(b * (jnp.sum(self.volume_extent_z[1] - maxz) / (self.volume_extent_z[1] - self.volume_extent_z[0]) - cost_limit)))
+            z = z[:N * self.Nmult]  # forcesym: drop mirrored copies
+            # state_to_coordinates orders z as [seismometer k of all boreholes]
+            # blocks, i.e. z[k*N + i] belongs to borehole i -> shape (Nmult, N).
+            minz = jnp.min(z.reshape((self.Nmult, N)), axis=0)
+            z0, z1 = self.volume_extent_z
+            total_depth = jnp.sum(z1 - minz) / (z1 - z0)
+            over_budget = jax.nn.sigmoid(b * (total_depth - cost_limit))
+            loss_value += A * over_budget
         # To avoid too large z-component (old)
         # loss_value *= np.exp(a*np.sum((z/600)**expon))
+        if extra_loss_fn is not None:
+            loss_value = loss_value + extra_loss_fn(
+                self, state, N=N, freq=freq, SNR=SNR, p=p, mirror=mirror,
+                combine_in=combine_in, residual_limits=residual_limits,
+                cost_limit=cost_limit, loss=loss,
+            )
         return loss_value
 
 
@@ -978,27 +1050,30 @@ class AnalyticResidual:
         Returns
         -------
         float
-            Sum over frequencies of residual * penalty_factor(residual vs. limit).
+            Sum of per-frequency residuals, plus an additive penalty term for
+            each frequency whose residual exceeds its target (see loss_function's
+            docstring for why additive rather than multiplicative).
         """
         if residual_limits is None:
             residual_limits = jnp.ones((len(freqs)))
 
-        A = 100 * len(freqs)  # penalty factor
-        b = 1000               # steepness
+        A = 2 * len(freqs)  # penalty added per frequency that exceeds its target
+        b = 100               # steepness
 
         def _residual_at_freq(freq):
             return self.residual(state, N, freq, SNR, p, mirror=mirror, combine_in=combine_in)
 
         residual_value = jax.vmap(_residual_at_freq)(jnp.asarray(freqs))
         # loss_value += residual_value * np.exp(9000*(residual_value/residual_limits[i])**20)  # old alternative penalty, unused
-        loss_value = jnp.sum(residual_value * (1 + (A - 1) * 1 / (1 + jnp.exp(-b * (residual_value - residual_limits)))))
+        over_limit = 1 / (1 + jnp.exp(-b * (residual_value - residual_limits)))
+        loss_value = jnp.sum(residual_value) + A * jnp.sum(over_limit)
         return loss_value
 
 
     # ************************** OPTIMIZATION ************************** #
 
     def optimize_PSO(self, N, freq, SNR, p, mirror="all", combine_in=True,
-                     residual_limits=None, cost_limit=None, loss="residual",
+                     residual_limits=None, cost_limit=None, loss="residual", extra_loss_fn=None,
                      optimization_options=None, worker=1, threads_per_worker=None,
                      savename="", step_callback=None, stop_event=None):
         """
@@ -1018,9 +1093,10 @@ class AnalyticResidual:
             Mirror selection for the residual. The default is "all".
         combine_in : bool, optional
             Whether to treat in-mirrors as correlated. The default is True.
-        residual_limits, cost_limit, loss : optional
-            Forwarded to loss_function() — see there for details. The default
-            loss is "residual" (plain residual, boundary-penalized).
+        residual_limits, cost_limit, loss, extra_loss_fn : optional
+            Forwarded to loss_function() — see there for details, including
+            extra_loss_fn's picklability requirement when worker > 1 (below).
+            The default loss is "residual" (plain residual, boundary-penalized).
         optimization_options : dict, optional
             PSO hyperparameters (swarm_size, c1, c2, w, k, p, niter, ftol, ftol_iter).
         worker : int, optional
@@ -1140,7 +1216,7 @@ class AnalyticResidual:
             try:
                 optimization_result = optimizer.optimize(
                     wrapped_pso, self.optimization_options["niter"],
-                    n_processes=None, func=self.loss_function, args=(N, freq, SNR, p, mirror, combine_in, residual_limits, cost_limit, loss)
+                    n_processes=None, func=self.loss_function, args=(N, freq, SNR, p, mirror, combine_in, residual_limits, cost_limit, loss, extra_loss_fn)
                 )
                 best_cost, best_pos = optimization_result[0], optimization_result[1]
             except _PSOStopped:
@@ -1162,7 +1238,7 @@ class AnalyticResidual:
 
 
     def optimize_DE(self, N, freq, SNR, p, mirror="all", combine_in=True,
-                     residual_limits=None, cost_limit=None, loss="residual",
+                     residual_limits=None, cost_limit=None, loss="residual", extra_loss_fn=None,
                      optimization_options=None, worker=1, threads_per_worker=None,
                      savename="", step_callback=None, stop_event=None):
         """
@@ -1182,9 +1258,10 @@ class AnalyticResidual:
             Mirror selection for the residual. The default is "all".
         combine_in : bool, optional
             Whether to treat in-mirrors as correlated. The default is True.
-        residual_limits, cost_limit, loss : optional
-            Forwarded to loss_function() — see there for details. The default
-            loss is "residual" (plain residual, boundary-penalized).
+        residual_limits, cost_limit, loss, extra_loss_fn : optional
+            Forwarded to loss_function() — see there for details, including
+            extra_loss_fn's picklability requirement when worker > 1 (below).
+            The default loss is "residual" (plain residual, boundary-penalized).
         optimization_options : dict, optional
             DE hyperparameters (popsize, recombination, mutation, niter, ftol).
         worker : int, optional
@@ -1231,7 +1308,7 @@ class AnalyticResidual:
         bound = np.array([self.lower_bound, self.upper_bound]).T
         x_bound = list(bound) * N
 
-        residual_parameter = (N, freq, SNR, p, mirror, combine_in, residual_limits, cost_limit, loss)
+        residual_parameter = (N, freq, SNR, p, mirror, combine_in, residual_limits, cost_limit, loss, extra_loss_fn)
 
         iteration = [0]
 
@@ -1286,8 +1363,8 @@ class AnalyticResidual:
 
 
     def optimize_Adam(self, N, freq, SNR, p, mirror="all", combine_in=True,
-                     residual_limits=None, cost_limit=None, loss="residual", 
-                     optimization_options=None, initial_state=None, 
+                     residual_limits=None, cost_limit=None, loss="residual", extra_loss_fn=None,
+                     optimization_options=None, initial_state=None,
                      savename="", step_callback=None, stop_event=None):
         """
         Optimize seismometer positions with the Adam gradient-descent algorithm.
@@ -1310,9 +1387,13 @@ class AnalyticResidual:
             Mirror selection for the residual. The default is "all".
         combine_in : bool, optional
             Whether to treat in-mirrors as correlated. The default is True.
-        residual_limits, cost_limit, loss : optional
+        residual_limits, cost_limit, loss, extra_loss_fn : optional
             Forwarded to loss_function() — see there for details. The default
-            loss is "residual" (plain residual, boundary-penalized).
+            loss is "residual" (plain residual, boundary-penalized). Note that
+            Adam differentiates through the whole loss (jax.value_and_grad), so
+            an extra_loss_fn used here must be differentiable w.r.t. `state`, not
+            just evaluable — unlike with optimize_PSO/optimize_DE, which are
+            gradient-free.
         optimization_options : dict, optional
             Adam hyperparameters:
                 learning_rate : step size (default 1e-5)
@@ -1359,7 +1440,7 @@ class AnalyticResidual:
 
         # --- Differentiable loss closure (value + gradient in one pass) ---
         def loss_fn(s):
-            return self.loss_function(s, N, freq, SNR, p, mirror, combine_in, residual_limits, cost_limit, loss)
+            return self.loss_function(s, N, freq, SNR, p, mirror, combine_in, residual_limits, cost_limit, loss, extra_loss_fn)
 
         vg_fn = jax.jit(jax.value_and_grad(loss_fn))
 
@@ -1419,7 +1500,7 @@ class AnalyticResidual:
 
     def optimize_chain(self, N, freq, SNR, p, chain, mirror="all",
                      combine_in=True, residual_limits=None, cost_limit=None,
-                     loss="residual", worker=1, threads_per_worker=None, savename="", step_callback=None,
+                     loss="residual", extra_loss_fn=None, worker=1, threads_per_worker=None, savename="", step_callback=None,
                      stop_event=None, stage_callback=None):
         """
         Run a sequence of optimizers, passing each result as the warm-start for the next.
@@ -1450,9 +1531,11 @@ class AnalyticResidual:
             Mirror selection for the residual. The default is "all".
         combine_in : bool, optional
             Whether to treat in-mirrors as correlated. The default is True.
-        residual_limits, cost_limit, loss : optional
-            Forwarded to loss_function() — see there for details. The default
-            loss is "residual" (plain residual, boundary-penalized).
+        residual_limits, cost_limit, loss, extra_loss_fn : optional
+            Forwarded to every stage's loss_function() call — see loss_function()
+            for details, including extra_loss_fn's picklability requirement when
+            worker > 1 (below) and differentiability requirement for Adam stages.
+            The default loss is "residual" (plain residual, boundary-penalized).
         worker : int, optional
             Forwarded to each PSO/DE stage as their `worker` (see optimize_PSO/
             optimize_DE for what it does and its requirements); ignored by Adam
@@ -1496,7 +1579,7 @@ class AnalyticResidual:
                 current_residual, current_state = self.optimize_PSO(
                     N, freq, SNR, p, mirror=mirror, combine_in=combine_in,
                     residual_limits=residual_limits, cost_limit=cost_limit,
-                    loss=loss, optimization_options=options, worker=worker,
+                    loss=loss, extra_loss_fn=extra_loss_fn, optimization_options=options, worker=worker,
                     threads_per_worker=threads_per_worker,
                     step_callback=step_callback,
                     stop_event=stop_event, savename=savename
@@ -1506,7 +1589,7 @@ class AnalyticResidual:
                 current_residual, current_state = self.optimize_DE(
                     N, freq, SNR, p, mirror=mirror, combine_in=combine_in,
                     residual_limits=residual_limits, cost_limit=cost_limit,
-                    loss=loss, optimization_options=options, worker=worker,
+                    loss=loss, extra_loss_fn=extra_loss_fn, optimization_options=options, worker=worker,
                     threads_per_worker=threads_per_worker,
                     step_callback=step_callback,
                     stop_event=stop_event, savename=savename
@@ -1514,10 +1597,10 @@ class AnalyticResidual:
 
             elif method_lc == "adam":
                 current_residual, current_state = self.optimize_Adam(
-                    N, freq, SNR, p, mirror=mirror, combine_in=combine_in, 
-                    residual_limits=residual_limits, cost_limit=cost_limit, 
-                    loss=loss, optimization_options=options, 
-                    initial_state=current_state, step_callback=step_callback, 
+                    N, freq, SNR, p, mirror=mirror, combine_in=combine_in,
+                    residual_limits=residual_limits, cost_limit=cost_limit,
+                    loss=loss, extra_loss_fn=extra_loss_fn, optimization_options=options,
+                    initial_state=current_state, step_callback=step_callback,
                     stop_event=stop_event, savename=savename
                 )
 
@@ -1744,7 +1827,7 @@ class ReadData:
                                          dtype=str, skiprows=timeline + blocksize * i, max_rows=1, delimiter="ö", comments="//"))
             self.time = float(timestring.split(' in ')[1].split(' min')[0])
             statestring = str(np.loadtxt(self.folder + "/" + str(self.N) + self.tag + self.appendix + str(N) + ".txt",
-                                          dtype=str, skiprows=stateline, max_rows=1, delimiter="ö"))
+                                          dtype=str, skiprows=stateline + blocksize * i, max_rows=1, delimiter="ö"))
             self.state = np.array(ast.literal_eval(statestring.split("(")[1].split(")")[0]))
 
             pstring = str(np.loadtxt(self.folder + "/" + str(self.N) + self.tag + self.appendix + str(N) + ".txt",

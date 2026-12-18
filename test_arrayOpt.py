@@ -343,7 +343,9 @@ def test_broadband_and_budget_loss():
     test_state = np.array([0., 0., 0., 50., 50., 50.])
 
     # broadband: exceeding residual_limits should sharply inflate the loss
-    limits_easy = np.ones(2)         # never violated: residual() is always <= 1
+    # Note: this test_state mitigates poorly (residual ~1 per freq), so a limit of
+    # exactly 1 sits right on the sigmoid's midpoint — use a limit well above 1.
+    limits_easy = np.full(2, 10.)    # never violated: residual() is always <= 1
     limits_hard = np.full(2, 1e-6)   # always violated
 
     loss_easy   = float(ar.loss_function(test_state, N, freqs, SNR, p, loss="broadband unlimited", residual_limits=limits_easy))
@@ -358,9 +360,12 @@ def test_broadband_and_budget_loss():
         f"loss_function(loss='broadband unlimited') = {loss_easy} should exactly match "
         f"broadband_loss() called directly = {loss_direct} (no other penalty is active)."
     )
-    assert loss_hard > 10 * loss_easy, (
-        f"exceeding residual_limits should sharply inflate the broadband loss, but "
-        f"hard-limits loss={loss_hard:.4f} is not >> easy-limits loss={loss_easy:.4f}."
+    # Each violated frequency must cost more than the largest possible residual
+    # contribution of that frequency (1), so violating a limit never pays off.
+    assert loss_hard - loss_easy > len(freqs), (
+        f"exceeding residual_limits should add a penalty > 1 per violated frequency, but "
+        f"hard-limits loss={loss_hard:.4f} - easy-limits loss={loss_easy:.4f} "
+        f"<= {len(freqs)}."
     )
 
     # budget: cost_limit must be a no-op unless "budget" is also present in loss

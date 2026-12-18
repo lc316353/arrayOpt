@@ -1,0 +1,23 @@
+# Python environments and caches
+.venv_optax/
+__pycache__/
+*.pyc
+
+# Logs and scratch work
+*.log
+scratch_legend_test/
+
+# Generated plots
+*.png
+
+# Local Claude Code settings
+.claude/
+
+# Local scripts and outputs not meant for the repo
+15BB5fcTESTmultiple3Resultsall15.txt
+TestFrancFunc.py
+penalty_sigmoid.svg
+plotBroadbandFromFile.py
+plotCubeResidual.py
+plotMultipleResults.py
+plot_penalty_sigmoid.py
